@@ -8,9 +8,11 @@ Fish only count once you are back at the surface, and the more you bring up in o
 
 ## Play
 
-You need Nili 0.5.2 or newer.
+You need [Nili](https://www.nili-lang.org) 0.5.2 or newer.
 
 ```
+git clone https://github.com/tuna4ll/sealdive
+cd sealdive
 nili build main.nili -o nili-dive -O2
 ./nili-dive
 ```
