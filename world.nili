@@ -1,0 +1,706 @@
+// everything that lives in the water and the rules it follows. nothing here knows about the terminal
+import std.math;
+import std.random;
+
+// the sea goes around: fish, sharks and the floor repeat after this many pixels
+pub WIDTH = 600.0;
+pub FLOOR = 262.0;
+pub STEP = 0.016666666666666666;
+
+CRUISE = 38.0;
+DIVE = 34.0;
+DASH = 2.3;
+// a fish this close to the mouth is caught
+REACH = 5.5;
+
+pub struct Spot {
+    x: float,
+    y: float,
+}
+
+pub enum Kind {
+    Sprat,
+    Mackerel,
+    Angler,
+    Golden,
+}
+
+pub struct Fish {
+    kind: Kind,
+    x: float,
+    y: float,
+    vx: float,
+    vy: float,
+    // where in its wiggle it is, so no two move the same
+    phase: float,
+    // the depth it goes back to
+    home: float,
+}
+
+pub struct Shark {
+    x: float,
+    y: float,
+    vx: float,
+    vy: float,
+    phase: float,
+    home: float,
+    // seconds left of a hunt, below 0 it rests before the next
+    hunt: float,
+}
+
+pub struct Jelly {
+    x: float,
+    y: float,
+    phase: float,
+    home: float,
+}
+
+pub struct Bubble {
+    x: float,
+    y: float,
+    vx: float,
+    vy: float,
+    age: float,
+    life: float,
+    // drops of a splash fall, bubbles rise
+    falls: bool,
+}
+
+pub enum Note {
+    Caught,
+    Banked,
+    Hurt,
+    Gift,
+}
+
+// a word that floats up from where something happened
+pub struct Pop {
+    x: float,
+    y: float,
+    age: float,
+    note: Note,
+    amount: int,
+}
+
+pub struct Orders {
+    // -1, 0 or 1
+    x: int,
+    y: int,
+    dash: bool,
+}
+
+pub struct World {
+    time: float,
+    // the seal
+    x: float,
+    y: float,
+    vx: float,
+    vy: float,
+    side: int,
+    rise: int,
+    // how much longer it keeps going up or down after a key
+    rise_left: float,
+    dash_left: float,
+    dash_wait: float,
+    safe: float,
+    air: float,
+    // the head first, then down to the tail. each follows the one before
+    spine: Vec[Spot],
+    // caught on this dive and only worth something once back up
+    haul: int,
+    caught: int,
+    score: int,
+    fish_total: int,
+    dives: int,
+    deepest: float,
+    // rewinds earned that the game has not handed out yet
+    gifts: int,
+    next_gift: int,
+    under: bool,
+    over: bool,
+    shake: float,
+    fish: Vec[Fish],
+    sharks: Vec[Shark],
+    jellies: Vec[Jelly],
+    bubbles: Vec[Bubble],
+    pops: Vec[Pop],
+    dice: random.Random,
+}
+
+pub func none() -> Orders {
+    return Orders { x: 0, y: 0, dash: false };
+}
+
+// how far b is from a the short way around the sea
+pub func across(a: float, b: float) -> float {
+    mut d = math.fmod(b - a, WIDTH);
+    if d > WIDTH / 2.0 {
+        d -= WIDTH;
+    }
+    if d < 0.0 - WIDTH / 2.0 {
+        d += WIDTH;
+    }
+    return d;
+}
+
+// a wave that fits n times around the sea
+pub func ripple(x: float, n: int, shift: float) -> float {
+    return math.sin(x * math.TAU * float(n) / WIDTH + shift);
+}
+
+pub func surface(x: float, time: float) -> float {
+    return 1.3 * ripple(x, 7, time * 1.1) + 0.6 * ripple(x, 19, 0.0 - time * 1.9);
+}
+
+pub func ground(x: float) -> float {
+    return FLOOR - 9.0 - 6.0 * ripple(x, 5, 0.4) - 3.0 * ripple(x, 13, 2.0);
+}
+
+func clamp(v: float, low: float, high: float) -> float {
+    return max(low, min(high, v));
+}
+
+pub func multiplier(caught: int) -> int {
+    return min(5, 1 + caught / 4);
+}
+
+pub func points(kind: &Kind) -> int {
+    match kind {
+        Kind.Sprat => { return 10; }
+        Kind.Mackerel => { return 30; }
+        Kind.Angler => { return 100; }
+        Kind.Golden => { return 250; }
+    }
+}
+
+pub func new(seed: int) -> World {
+    mut w = World {
+        time: 0.0,
+        x: 0.0,
+        y: 6.0,
+        vx: CRUISE,
+        vy: 0.0,
+        side: 1,
+        rise: 0,
+        rise_left: 0.0,
+        dash_left: 0.0,
+        dash_wait: 0.0,
+        safe: 0.0,
+        air: 1.0,
+        spine: Vec.new(),
+        haul: 0,
+        caught: 0,
+        score: 0,
+        fish_total: 0,
+        dives: 0,
+        deepest: 0.0,
+        gifts: 0,
+        next_gift: 1000,
+        under: false,
+        over: false,
+        shake: 0.0,
+        fish: Vec.new(),
+        sharks: Vec.new(),
+        jellies: Vec.new(),
+        bubbles: Vec.new(),
+        pops: Vec.new(),
+        dice: random.new(seed),
+    };
+    for i in 0..10 {
+        w.spine.push(Spot { x: 0.0 - float(i) * 1.8, y: 6.0 });
+    }
+    w.stock(true);
+    return w;
+}
+
+// in the dark the sea shows only what gives light, and what is near the seal
+pub func daylight(y: float) -> float {
+    return clamp(1.15 - (y - 60.0) / 150.0, 0.16, 1.0);
+}
+
+impl World {
+    // a snapshot for the rewind
+    func copy(&self) -> World {
+        return World {
+            time: self.time,
+            x: self.x,
+            y: self.y,
+            vx: self.vx,
+            vy: self.vy,
+            side: self.side,
+            rise: self.rise,
+            rise_left: self.rise_left,
+            dash_left: self.dash_left,
+            dash_wait: self.dash_wait,
+            safe: self.safe,
+            air: self.air,
+            spine: self.spine.clone(),
+            haul: self.haul,
+            caught: self.caught,
+            score: self.score,
+            fish_total: self.fish_total,
+            dives: self.dives,
+            deepest: self.deepest,
+            gifts: self.gifts,
+            next_gift: self.next_gift,
+            under: self.under,
+            over: self.over,
+            shake: self.shake,
+            fish: self.fish.clone(),
+            sharks: self.sharks.clone(),
+            jellies: self.jellies.clone(),
+            bubbles: self.bubbles.clone(),
+            pops: self.pops.clone(),
+            dice: self.dice,
+        };
+    }
+
+    func between(mut self, low: float, high: float) -> float {
+        return low + (high - low) * self.dice.fraction();
+    }
+
+    // somewhere the player is not looking, or anywhere for the first ones
+    func far_away(mut self, anywhere: bool) -> float {
+        if anywhere {
+            return self.x + self.between(40.0, WIDTH - 40.0);
+        }
+        return self.x + WIDTH / 2.0 + self.between(-60.0, 60.0);
+    }
+
+    func count(&self, kind: Kind) -> int {
+        mut n = 0;
+        for f in self.fish {
+            if f.kind == kind {
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    func add_fish(mut self, kind: Kind, x: float, y: float, speed: float) {
+        phase = self.between(0.0, 6.0);
+        self.fish.push(Fish { kind: kind, x: x, y: y, vx: speed, vy: 0.0, phase: phase, home: y });
+    }
+
+    func way(mut self) -> float {
+        if self.dice.coin() {
+            return 1.0;
+        }
+        return -1.0;
+    }
+
+    // keeps the sea full. later dives have more that bites
+    func stock(mut self, anywhere: bool) {
+        while self.count(Kind.Sprat) < 34 {
+            x = self.far_away(anywhere);
+            y = self.between(16.0, 92.0);
+            speed = self.way() * self.between(8.0, 13.0);
+            for i in 0..self.dice.between(4, 7) {
+                dx = self.between(-13.0, 13.0);
+                dy = self.between(-6.0, 6.0);
+                self.add_fish(Kind.Sprat, x + dx, y + dy, speed);
+            }
+        }
+        while self.count(Kind.Mackerel) < 16 {
+            x = self.far_away(anywhere);
+            y = self.between(75.0, 180.0);
+            speed = self.way() * self.between(12.0, 18.0);
+            for i in 0..self.dice.between(2, 3) {
+                dx = self.between(-14.0, 14.0);
+                dy = self.between(-7.0, 7.0);
+                self.add_fish(Kind.Mackerel, x + dx, y + dy, speed);
+            }
+        }
+        while self.count(Kind.Angler) < 6 {
+            x = self.far_away(anywhere);
+            y = self.between(185.0, 232.0);
+            speed = self.way() * self.between(4.0, 7.0);
+            self.add_fish(Kind.Angler, x, y, speed);
+        }
+        while self.count(Kind.Golden) < 1 {
+            x = self.far_away(anywhere);
+            y = self.between(110.0, 220.0);
+            speed = self.way() * 24.0;
+            self.add_fish(Kind.Golden, x, y, speed);
+        }
+        while len(self.jellies) < min(12, 6 + self.dives / 2) {
+            x = self.far_away(anywhere);
+            y = self.between(45.0, 170.0);
+            phase = self.between(0.0, 6.0);
+            self.jellies.push(Jelly { x: x, y: y, phase: phase, home: y });
+        }
+        while len(self.sharks) < min(6, 1 + self.dives / 3) {
+            // the first shark is never close by
+            x = self.x + WIDTH / 2.0 + self.between(-60.0, 60.0);
+            y = self.between(95.0, 200.0);
+            vx = self.way() * 16.0;
+            self.sharks.push(Shark { x: x, y: y, vx: vx, vy: 0.0, phase: 0.0, home: y, hunt: 0.0 });
+        }
+    }
+
+    func bubble(mut self, x: float, y: float, vx: float, vy: float, life: float, falls: bool) {
+        if len(self.bubbles) < 160 {
+            self.bubbles.push(Bubble { x: x, y: y, vx: vx, vy: vy, age: 0.0, life: life, falls: falls });
+        }
+    }
+
+    func splash(mut self, strength: float) {
+        for i in 0..int(6.0 + strength * 0.35) {
+            vx = self.between(-22.0, 22.0) + self.vx * 0.3;
+            vy = 0.0 - self.between(12.0, 24.0 + strength * 0.6);
+            self.bubble(self.x, -1.0, vx, vy, 1.4, true);
+        }
+    }
+
+    func pop(mut self, x: float, y: float, note: Note, amount: int) {
+        self.pops.push(Pop { x: x, y: y, age: 0.0, note: note, amount: amount });
+    }
+
+    func steer(mut self, orders: Orders) {
+        if orders.x != 0 {
+            self.side = orders.x;
+        }
+        if orders.y != 0 {
+            self.rise = orders.y;
+            // a terminal never says when a key is let go, only that a held one comes again. this bridges the
+            // time until the first repeat
+            self.rise_left = 0.62;
+        }
+        if orders.x != 0 && orders.y == 0 {
+            self.rise_left = min(self.rise_left, 0.18);
+        }
+        if orders.dash && self.dash_wait <= 0.0 && self.y > -2.0 {
+            self.dash_left = 0.34;
+            self.dash_wait = 0.75;
+            self.air -= 0.03;
+            for i in 0..7 {
+                vx = self.between(-14.0, 14.0) - self.vx * 0.3;
+                vy = self.between(-12.0, 6.0);
+                tail = self.spine[len(self.spine) - 1];
+                self.bubble(tail.x, tail.y, vx, vy, 1.2, false);
+            }
+        }
+    }
+
+    func swim(mut self) {
+        self.rise_left -= STEP;
+        self.dash_left -= STEP;
+        self.dash_wait -= STEP;
+        self.safe -= STEP;
+        self.shake = max(0.0, self.shake - STEP * 2.5);
+        top = surface(self.x, self.time);
+        if self.y < top - 1.0 {
+            // in the air it only falls
+            self.vy += 105.0 * STEP;
+        } else {
+            mut wish_x = float(self.side) * CRUISE;
+            mut wish_y = 0.0;
+            if self.rise_left > 0.0 {
+                wish_y = float(self.rise) * DIVE;
+            }
+            if self.dash_left > 0.0 {
+                wish_x *= DASH;
+                wish_y *= DASH;
+            }
+            grip = 6.5 * STEP;
+            self.vx += (wish_x - self.vx) * grip;
+            self.vy += (wish_y - self.vy) * grip;
+            // near the surface it floats up by itself when nobody pulls it down
+            if self.y < top + 7.0 && self.rise_left <= 0.0 {
+                self.vy -= 14.0 * STEP;
+                if self.y < top + 0.4 {
+                    self.vy = max(self.vy, 0.0);
+                }
+            }
+        }
+        was = self.y;
+        self.x += self.vx * STEP;
+        self.y += self.vy * STEP;
+        if was < top - 1.5 && self.y >= top - 1.5 {
+            self.splash(self.vy);
+        }
+        bottom = min(ground(self.x), ground(self.x - float(self.side) * 9.0)) - 4.5;
+        if self.y > bottom {
+            self.y = bottom;
+            self.vy = min(self.vy, 0.0);
+        }
+        self.spine[0] = Spot { x: self.x, y: self.y };
+        for i in 1..len(self.spine) {
+            front = self.spine[i - 1];
+            mut back = self.spine[i];
+            dx = back.x - front.x;
+            dy = back.y - front.y;
+            d = max(0.001, math.hypot(dx, dy));
+            back.x = front.x + dx / d * 1.8;
+            back.y = front.y + dy / d * 1.8;
+            self.spine[i] = back;
+        }
+    }
+
+    // breathing, and the points that count once the seal is up
+    func breathe(mut self) {
+        if self.y <= surface(self.x, self.time) + 3.5 {
+            self.air = min(1.0, self.air + STEP * 1.1);
+            if self.haul > 0 {
+                amount = self.haul * multiplier(self.caught);
+                self.score += amount;
+                self.pop(self.x, self.y - 5.0, Note.Banked, amount);
+                self.haul = 0;
+            }
+            self.caught = 0;
+            if self.under {
+                self.under = false;
+                self.dives += 1;
+                self.stock(false);
+            }
+            while self.score >= self.next_gift {
+                self.next_gift += 1500;
+                self.gifts += 1;
+                self.pop(self.x, self.y - 9.0, Note.Gift, 0);
+            }
+            return;
+        }
+        if self.y > 14.0 {
+            self.under = true;
+        }
+        self.deepest = max(self.deepest, self.y);
+        self.air -= STEP * (0.031 + 0.0022 * float(min(self.dives, 10)));
+        if self.dice.fraction() < STEP * 1.6 {
+            vx = self.between(-2.0, 2.0);
+            self.bubble(self.x + float(self.side) * 2.0, self.y - 1.0, vx, -9.0, 3.5, false);
+        }
+    }
+
+    func hurt(mut self, x: float, y: float, cost: float, push: float) {
+        if self.safe > 0.0 {
+            return;
+        }
+        self.air -= cost;
+        self.safe = 1.7;
+        self.shake = 1.0;
+        dx = across(x, self.x);
+        dy = self.y - y;
+        d = max(0.5, math.hypot(dx, dy));
+        self.vx = dx / d * push;
+        self.vy = dy / d * push;
+        self.pop(self.x, self.y - 5.0, Note.Hurt, 0);
+        for i in 0..14 {
+            vx = self.between(-26.0, 26.0);
+            vy = self.between(-26.0, 14.0);
+            self.bubble(self.x, self.y, vx, vy, 1.5, false);
+        }
+    }
+
+    func move_fish(mut self) {
+        mut eaten: Vec[int] = Vec.new();
+        for i in 0..len(self.fish) {
+            mut f = self.fish[i];
+            mut calm = 11.0;
+            mut fear = 15.0;
+            mut fast = 29.0;
+            match f.kind {
+                Kind.Mackerel => { calm = 16.0; fear = 24.0; fast = 47.0; }
+                Kind.Angler => { calm = 5.0; fear = 12.0; fast = 15.0; }
+                Kind.Golden => { calm = 26.0; fear = 34.0; fast = 60.0; }
+                _ => {}
+            }
+            dx = across(self.x, f.x);
+            dy = f.y - self.y;
+            d = max(0.5, math.hypot(dx, dy));
+            if d < fear {
+                f.vx += (dx / d * fast - f.vx) * 5.0 * STEP;
+                f.vy += (dy / d * fast * 0.7 - f.vy) * 5.0 * STEP;
+            } else {
+                mut wish = calm;
+                if f.vx < 0.0 {
+                    wish = 0.0 - calm;
+                }
+                f.vx += (wish - f.vx) * 1.5 * STEP;
+                f.vy += ((f.home - f.y) * 0.5 + 3.0 * math.sin(self.time * 1.3 + f.phase) - f.vy) * 1.5 * STEP;
+            }
+            f.x += f.vx * STEP;
+            f.y = clamp(f.y + f.vy * STEP, 8.0, ground(f.x) - 5.0);
+            self.fish[i] = f;
+            if d < REACH {
+                eaten.push(i);
+            }
+        }
+        while let Some(i) = eaten.pop() {
+            f = self.fish.remove(i);
+            worth = points(&f.kind);
+            self.haul += worth;
+            self.caught += 1;
+            self.fish_total += 1;
+            self.pop(f.x, f.y - 3.0, Note.Caught, worth);
+            for k in 0..5 {
+                vx = self.between(-12.0, 12.0);
+                vy = self.between(-14.0, 4.0);
+                self.bubble(f.x, f.y, vx, vy, 0.9, false);
+            }
+        }
+    }
+
+    func move_sharks(mut self) {
+        for i in 0..len(self.sharks) {
+            mut s = self.sharks[i];
+            dx = across(s.x, self.x);
+            dy = self.y - s.y;
+            d = max(0.5, math.hypot(dx, dy));
+            // it does not come up to where the light is
+            near = d < 62.0 && self.y > 45.0;
+            if s.hunt <= 0.0 {
+                s.hunt = min(0.0, s.hunt + STEP);
+                if near && s.hunt == 0.0 && dx * s.vx > 0.0 {
+                    s.hunt = 4.5;
+                }
+            } else {
+                s.hunt -= STEP;
+                if s.hunt <= 0.0 || self.y < 30.0 || self.safe > 0.0 {
+                    s.hunt = -3.5;
+                }
+            }
+            if s.hunt > 0.0 {
+                s.vx += (dx / d * 43.0 - s.vx) * 1.7 * STEP;
+                s.vy += (dy / d * 34.0 - s.vy) * 1.7 * STEP;
+            } else {
+                mut wish = 16.0;
+                if s.vx < 0.0 {
+                    wish = -16.0;
+                }
+                s.vx += (wish - s.vx) * 1.2 * STEP;
+                s.vy += ((s.home - s.y) * 0.4 - s.vy) * 1.2 * STEP;
+            }
+            s.phase += STEP * (4.0 + abs(s.vx) * 0.16);
+            s.x += s.vx * STEP;
+            s.y = clamp(s.y + s.vy * STEP, 24.0, ground(s.x) - 8.0);
+            self.sharks[i] = s;
+            // the mouth is in front of its middle
+            mut mouth = s.x + 9.0;
+            if s.vx < 0.0 {
+                mouth = s.x - 9.0;
+            }
+            if math.hypot(across(mouth, self.x), self.y - s.y) < 8.0 {
+                self.hurt(s.x, s.y, 0.3, 70.0);
+            }
+        }
+    }
+
+    func move_rest(mut self) {
+        for i in 0..len(self.jellies) {
+            mut j = self.jellies[i];
+            j.y = j.home + 11.0 * math.sin(self.time * 0.5 + j.phase);
+            j.x += 2.2 * math.sin(self.time * 0.21 + j.phase) * STEP;
+            self.jellies[i] = j;
+            if math.hypot(across(j.x, self.x), self.y - j.y) < 6.5 {
+                self.hurt(j.x, j.y, 0.15, 48.0);
+            }
+        }
+        mut kept: Vec[Bubble] = Vec.new();
+        for old in self.bubbles {
+            mut b = old;
+            b.age += STEP;
+            if b.falls {
+                b.vy += 85.0 * STEP;
+            } else {
+                b.vy += (-13.0 - b.vy) * 2.0 * STEP;
+                b.vx += (3.0 * math.sin(self.time * 5.0 + b.life * 40.0) - b.vx) * 2.5 * STEP;
+            }
+            b.x += b.vx * STEP;
+            b.y += b.vy * STEP;
+            top = surface(b.x, self.time);
+            gone = if b.falls { b.y > top + 1.0 && b.vy > 0.0 } else { b.y < top + 1.0 };
+            if b.age < b.life && !gone {
+                kept.push(b);
+            }
+        }
+        self.bubbles = kept;
+        mut words: Vec[Pop] = Vec.new();
+        for old in self.pops {
+            mut p = old;
+            p.age += STEP;
+            p.y -= STEP * 9.0;
+            if p.age < 1.5 {
+                words.push(p);
+            }
+        }
+        self.pops = words;
+    }
+
+    func step(mut self, orders: Orders) {
+        self.time += STEP;
+        if self.over {
+            // out of breath, it drifts up on its own
+            self.vx *= 0.97;
+            self.vy += (-9.0 - self.vy) * STEP;
+            self.y = max(self.y + self.vy * STEP, 4.0);
+            self.x += self.vx * STEP;
+            self.move_rest();
+            return;
+        }
+        self.steer(orders);
+        self.swim();
+        self.breathe();
+        self.move_fish();
+        self.move_sharks();
+        self.move_rest();
+        if self.air <= 0.0 {
+            self.air = 0.0;
+            self.over = true;
+        }
+    }
+
+    // what a careful player would do. it plays behind the title, and in the tests
+    func autopilot(&self) -> Orders {
+        mut o = none();
+        for s in self.sharks {
+            dx = across(self.x, s.x);
+            if abs(dx) < 55.0 && abs(s.y - self.y) < 34.0 && self.y > 45.0 {
+                o.x = if dx > 0.0 { -1 } else { 1 };
+                o.y = -1;
+                o.dash = abs(dx) < 26.0;
+                return o;
+            }
+        }
+        // the way up takes a while, and some air has to be left at the top
+        if self.air < 0.16 + self.y / 34.0 * 0.05 || (self.y < 12.0 && self.air < 0.98) {
+            o.y = -1;
+            if self.y < 5.0 {
+                o.y = 0;
+            }
+            return o;
+        }
+        mut best = 1000000.0;
+        mut dx = 0.0;
+        mut dy = 20.0;
+        for f in self.fish {
+            x = across(self.x, f.x);
+            y = f.y - self.y;
+            // turning around costs time
+            mut cost = math.hypot(x, y * 1.4);
+            if x * float(self.side) < 0.0 {
+                cost += 30.0;
+            }
+            if f.y > 150.0 {
+                cost += 60.0;
+            }
+            if cost < best {
+                best = cost;
+                dx = x;
+                dy = y;
+            }
+        }
+        if abs(dx) > 7.0 {
+            o.x = if dx > 0.0 { 1 } else { -1 };
+        }
+        if abs(dy) > 2.5 {
+            o.y = if dy > 0.0 { 1 } else { -1 };
+        }
+        for j in self.jellies {
+            if math.hypot(across(self.x + float(self.side) * 8.0, j.x), j.y - self.y) < 13.0 {
+                o.y = if j.y > self.y { -1 } else { 1 };
+            }
+        }
+        o.dash = best < 26.0 && self.air > 0.6;
+        return o;
+    }
+}

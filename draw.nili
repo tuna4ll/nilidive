@@ -1,0 +1,621 @@
+// paints the world. colors follow the depth: a warm evening above, blue below it, black at the bottom
+import canvas;
+import std.math;
+import world;
+
+pub INK = 0x080a1f;
+pub SNOW = 0xf4f6ff;
+pub ICE = 0xb9c5fb;
+pub SALMON = 0xff9a8a;
+pub GOLD = 0xffd27a;
+SAND = 0x49509c;
+KELP = 0x2f9c8c;
+
+pub struct View {
+    // the world position of the top left pixel
+    x: float,
+    y: float,
+}
+
+struct Light {
+    x: float,
+    y: float,
+    reach: float,
+    power: float,
+}
+
+// follows the seal and looks a little ahead of it. place says how far down the picture it swims
+pub func follow(v: View, w: &world.World, wide: int, high: int, place: float, quick: bool) -> View {
+    want_x = w.x - float(wide) / 2.0 + w.vx * 0.32;
+    mut want_y = w.y - float(high) * place + w.vy * 0.12;
+    want_y = min(want_y, world.FLOOR + 6.0 - float(high));
+    want_y = max(want_y, 0.0 - min(30.0 + (place - 0.46) * 100.0, float(high) * (place - 0.04)));
+    if quick {
+        return View { x: want_x, y: want_y };
+    }
+    return View { x: v.x + (want_x - v.x) * 0.085, y: v.y + (want_y - v.y) * 0.085 };
+}
+
+// a number that looks random but is always the same for a place
+func grain(x: int, y: int) -> int {
+    mut h = wrapping_add(wrapping_mul(x, 374761393), wrapping_mul(y, 668265263));
+    h = wrapping_mul(h ^ ((h >> 13) & 0x7ffff), 1274126177);
+    return (h ^ (h >> 16)) & 0xffff;
+}
+
+func water(y: float) -> int {
+    if y < 40.0 {
+        return canvas.mix(0x6f88f5, 0x4a63e0, y / 40.0);
+    }
+    if y < 115.0 {
+        return canvas.mix(0x4a63e0, 0x2b3da6, (y - 40.0) / 75.0);
+    }
+    if y < 190.0 {
+        return canvas.mix(0x2b3da6, 0x151c55, (y - 115.0) / 75.0);
+    }
+    return canvas.mix(0x151c55, 0x0b0f33, (y - 190.0) / 70.0);
+}
+
+func sky(y: float) -> int {
+    // y goes from -30 at the top to 0 at the horizon
+    k = max(0.0, min(1.0, (y + 32.0) / 32.0));
+    if k < 0.5 {
+        return canvas.mix(0x6d7fe8, 0xb9a9ee, k * 2.0);
+    }
+    return canvas.mix(0xb9a9ee, 0xffc4ae, k * 2.0 - 1.0);
+}
+
+func paint_sea(c: &mut canvas.Canvas, w: &world.World, v: View) {
+    sun_x = float(c.w) * 0.72 - math.fmod(v.x * 0.02, 40.0);
+    for px in 0..c.w {
+        x = v.x + float(px);
+        top = world.surface(x, w.time);
+        floor = world.ground(x);
+        // hills far behind, they move at half the speed
+        far = v.x * 0.5 + float(px);
+        ridge = 150.0 + 26.0 * math.sin(far * 0.021) + 13.0 * math.sin(far * 0.057 + 1.0) + 4.0 * math.sin(far * 0.16);
+        for py in 0..c.h {
+            y = v.y + float(py);
+            mut color = 0;
+            if y < top {
+                color = sky(y);
+                dx = float(px) - sun_x;
+                dy = y + 10.0;
+                d = math.hypot(dx, dy);
+                if d < 7.0 {
+                    color = 0xfff3dd;
+                } else if d < 24.0 {
+                    color = canvas.mix(color, 0xffe2c4, (24.0 - d) / 24.0 * 0.6);
+                }
+                cloud = math.sin(far * 0.031 + 2.0) + 0.6 * math.sin(far * 0.083) + 0.3 * math.sin(far * 0.19);
+                if abs(y + 21.0) < (cloud - 0.55) * 4.0 {
+                    color = canvas.mix(color, 0xffffff, 0.45);
+                }
+            } else if y < top + 1.0 {
+                color = 0xe6ecff;
+            } else {
+                color = water(y);
+                // light falls in at a slant and fades on the way down
+                if y < 125.0 {
+                    lane = x + y * 0.55;
+                    mut beam = math.sin(lane * 0.043 + w.time * 0.22) + 0.65 * math.sin(lane * 0.117 - w.time * 0.15) - 0.45;
+                    beam = min(beam, 1.0) * (1.0 - y / 125.0);
+                    if beam > 0.0 {
+                        level = math.floor(beam * 6.0 + canvas.dither(int(math.floor(x)), int(y))) / 6.0;
+                        color = canvas.mix(color, 0xa9b9fa, level * 0.38);
+                    }
+                }
+                if y < top + 3.0 {
+                    color = canvas.mix(color, 0xc9d5ff, 0.35);
+                }
+                if y > ridge {
+                    color = canvas.mix(color, 0x0b0f33, 0.26);
+                }
+                if y > floor {
+                    n = grain(int(math.floor(x)), int(y)) & 15;
+                    color = canvas.mix(SAND, 0x1a2060, min(1.0, (y - floor) / 16.0));
+                    if y < floor + 1.0 {
+                        color = 0x7a83d6;
+                    } else if n == 0 {
+                        color = canvas.mix(color, 0x9aa3ee, 0.3);
+                    }
+                }
+            }
+            c.px[py * c.w + px] = color;
+        }
+    }
+}
+
+// plants and stones sit at fixed places of the sea floor
+func paint_floor(c: &mut canvas.Canvas, w: &world.World, v: View) {
+    first = int(math.floor(v.x / 11.0)) - 1;
+    for slot in first..first + c.w / 11 + 3 {
+        // the same again after one round, like everything else
+        turn = ((slot % 60) + 60) % 60;
+        r = grain(turn, 7);
+        x = float(slot * 11 + r % 9);
+        base = world.ground(x);
+        if base - v.y > float(c.h) + 40.0 {
+            continue;
+        }
+        at = int(math.floor(x - v.x));
+        what = (r >> 4) % 10;
+        if what < 5 {
+            high = 12 + (r >> 8) % 24;
+            for i in 0..high {
+                y = base - float(i) - v.y;
+                sway = math.sin(w.time * 0.9 + float(i) * 0.16 + x) * float(i) * 0.09;
+                sx = int(math.floor(x - v.x + sway));
+                c.blend(sx, int(math.floor(y)), KELP, 0.8);
+                if i % 5 == 2 {
+                    c.blend(sx + 1, int(math.floor(y)), KELP, 0.62);
+                    c.blend(sx + 2, int(math.floor(y)) - 1, KELP, 0.5);
+                } else if i % 5 == 4 {
+                    c.blend(sx - 1, int(math.floor(y)), KELP, 0.62);
+                    c.blend(sx - 2, int(math.floor(y)) - 1, KELP, 0.5);
+                }
+            }
+        } else if what < 7 {
+            size = 3 + (r >> 9) % 4;
+            for dy in 0..size + 1 {
+                half = int(math.sqrt(float(size * size - dy * dy)) * 1.5);
+                for dx in 0 - half..half + 1 {
+                    shade = if dy * 2 > size && dx < half / 2 { 0x5a63b4 } else { 0x343b86 };
+                    c.set(at + dx, int(math.floor(base - v.y)) - dy, shade);
+                }
+            }
+        } else if what < 9 {
+            tint = if (r >> 9) & 1 == 0 { SALMON } else { 0xc78bf0 };
+            y = int(math.floor(base - v.y));
+            for i in 0..6 {
+                c.blend(at, y - i, tint, 0.85);
+                if i > 1 {
+                    c.blend(at - i + 1, y - i, tint, 0.85);
+                    c.blend(at + i - 1, y - i, tint, 0.85);
+                }
+                if i > 3 {
+                    c.blend(at - 4 + i, y - i, tint, 0.7);
+                }
+            }
+        }
+    }
+}
+
+// flat ice drifts at the surface
+func paint_ice(c: &mut canvas.Canvas, w: &world.World, v: View) {
+    for i in 0..4 {
+        x = float(i) * 150.0 + 70.0;
+        middle = across_view(x, v, c.w);
+        half = 11 + (i * 7) % 9;
+        if middle < 0 - half || middle > c.w + half {
+            continue;
+        }
+        y = int(math.floor(world.surface(x, w.time) * 0.6 - v.y));
+        for dx in 0 - half..half + 1 {
+            edge = half - abs(dx);
+            c.set(middle + dx, y - 1, 0xffffff);
+            if edge > 1 {
+                c.set(middle + dx, y - 2, 0xffffff);
+                c.set(middle + dx, y, 0xdfe7ff);
+            }
+            if edge > 4 {
+                c.set(middle + dx, y + 1, 0xb4c3fb);
+                c.set(middle + dx, y - 3, 0xfff6ee);
+            }
+            if edge > 7 + (dx & 1) {
+                c.blend(middle + dx, y + 2, 0xb4c3fb, 0.7);
+            }
+        }
+    }
+}
+
+// the column of something that lives in the round sea, the copy nearest to the middle of the view
+func across_view(x: float, v: View, wide: int) -> int {
+    middle = v.x + float(wide) / 2.0;
+    return int(math.floor(float(wide) / 2.0 + world.across(middle, x)));
+}
+
+// a body like a leaf with a tail behind it, for fish and sharks. dir is 1 when it looks right
+func paint_body(c: &mut canvas.Canvas, x: int, y: int, dir: int, long: int, high: float, back: int, belly: int, wag: float) {
+    for i in 0..long {
+        // 0 at the nose, 1 where the tail begins
+        k = (float(i) + 0.5) / float(long);
+        thick = high * math.pow(math.sin(math.PI * math.pow(1.0 - k, 1.35)), 0.7);
+        bend = wag * k * k;
+        for dy in 0 - int(high) - 1..int(high) + 2 {
+            if abs(float(dy)) <= thick {
+                color = if float(dy) > thick * 0.25 { belly } else { back };
+                c.set(x + dir * (long / 2 - i), y + dy + int(math.round(bend)), color);
+            }
+        }
+    }
+    tail = max(2, int(high * 1.1));
+    for i in 0..tail {
+        for dy in 0 - i..i + 1 {
+            if abs(dy) * 2 >= i {
+                at = x + dir * (long / 2 - long - i);
+                c.set(at, y + dy + int(math.round(wag * (1.0 + float(i) * 0.2))), back);
+            }
+        }
+    }
+}
+
+func facing(vx: float) -> int {
+    return if vx < 0.0 { -1 } else { 1 };
+}
+
+func paint_fish(c: &mut canvas.Canvas, w: &world.World, v: View, lights: &mut Vec[Light]) {
+    for f in w.fish {
+        x = across_view(f.x, v, c.w);
+        y = int(math.floor(f.y - v.y));
+        if x < -16 || x > c.w + 16 || y < -10 || y > c.h + 10 {
+            continue;
+        }
+        dir = facing(f.vx);
+        wag = math.sin(w.time * (5.0 + abs(f.vx) * 0.22) + f.phase);
+        match f.kind {
+            world.Kind.Sprat => {
+                paint_body(c, x, y, dir, 5, 1.1, 0xffb59e, 0xfff0e2, wag * 0.6);
+                c.set(x + dir, y, INK);
+            }
+            world.Kind.Mackerel => {
+                paint_body(c, x, y, dir, 9, 2.0, 0x63e0c8, 0xe8fff8, wag * 0.9);
+                c.set(x + dir * 3, y - 1, INK);
+                c.set(x, y - 1, 0x2a9d8f);
+                c.set(x - dir * 2, y - 1, 0x2a9d8f);
+            }
+            world.Kind.Angler => {
+                paint_body(c, x, y, dir, 9, 3.2, 0x8a5aa8, 0x5f3d80, wag * 0.6);
+                c.set(x + dir * 3, y - 1, 0xffffff);
+                c.set(x + dir * 4, y + 1, 0xffffff);
+                c.set(x + dir * 2, y + 1, 0xffffff);
+                c.set(x + dir * 3, y + 1, INK);
+                c.set(x + dir * 3, y - 4, 0x8a5aa8);
+                c.set(x + dir * 4, y - 5, 0x8a5aa8);
+                c.set(x + dir * 5, y - 5, 0x8a5aa8);
+                c.set(x + dir * 6, y - 4, 0xffffff);
+                c.set(x + dir * 6, y - 3, GOLD);
+                glow = 0.85 + 0.15 * math.sin(w.time * 3.0 + f.phase);
+                lights.push(Light { x: float(x + dir * 6), y: float(y - 4), reach: 17.0, power: glow });
+            }
+            world.Kind.Golden => {
+                paint_body(c, x, y, dir, 10, 2.2, 0xffc93c, 0xfff1b8, wag);
+                c.set(x + dir * 3, y - 1, INK);
+                c.set(x - dir * 1, y - 3, 0xffe07a);
+                c.set(x, y - 3, 0xffe07a);
+                lights.push(Light { x: float(x), y: float(y), reach: 13.0, power: 0.8 });
+            }
+        }
+    }
+}
+
+func paint_sharks(c: &mut canvas.Canvas, w: &world.World, v: View) {
+    for s in w.sharks {
+        x = across_view(s.x, v, c.w);
+        y = int(math.floor(s.y - v.y));
+        if x < -30 || x > c.w + 30 || y < -16 || y > c.h + 16 {
+            continue;
+        }
+        dir = facing(s.vx);
+        wag = math.sin(s.phase) * 1.8;
+        paint_body(c, x, y, dir, 25, 4.0, 0x7683b8, 0xdfe6fb, wag);
+        // the fin everybody knows, and one below
+        for i in 0..5 {
+            for k in 0..5 - i {
+                c.set(x - dir * (i + k - 2), y - 4 - i, 0x66729f);
+            }
+        }
+        for i in 0..4 {
+            c.set(x + dir * (3 - i), y + 3 + i, 0x66729f);
+            c.set(x + dir * (2 - i), y + 3 + i, 0x66729f);
+        }
+        for i in 0..3 {
+            c.set(x + dir * 5, y - 1 + i, 0x4e5a85);
+            c.set(x + dir * 3, y - 1 + i, 0x4e5a85);
+        }
+        eye = if s.hunt > 0.0 { 0xff5a4a } else { INK };
+        c.set(x + dir * 8, y - 1, eye);
+        for i in 0..4 {
+            c.set(x + dir * (10 - i), y + 2, 0x4e5a85);
+        }
+        // teeth, so it is clear what it wants
+        if s.hunt > 0.0 {
+            c.set(x + dir * 9, y + 3, 0xffffff);
+            c.set(x + dir * 7, y + 3, 0xffffff);
+            c.set(x + dir * 8, y - 2, 0x3a4468);
+            c.set(x + dir * 9, y - 1, 0x3a4468);
+        }
+    }
+}
+
+func paint_jellies(c: &mut canvas.Canvas, w: &world.World, v: View, lights: &mut Vec[Light]) {
+    for j in w.jellies {
+        x = across_view(j.x, v, c.w);
+        y = int(math.floor(j.y - v.y));
+        if x < -12 || x > c.w + 12 || y < -12 || y > c.h + 14 {
+            continue;
+        }
+        beat = math.sin(w.time * 2.2 + j.phase);
+        wide = 5.0 + beat * 0.8;
+        for dy in 0..5 {
+            half = int(wide * math.sqrt(1.0 - float(dy * dy) / 26.0));
+            for dx in 0 - half..half + 1 {
+                rim = abs(dx) == half || dy == 4;
+                c.blend(x + dx, y - dy, if rim { 0xffd0ee } else { 0xf08fd0 }, if rim { 0.85 } else { 0.55 });
+            }
+        }
+        c.blend(x - 2, y - 3, 0xffffff, 0.7);
+        for k in 0..4 {
+            for i in 1..8 - (k & 1) * 2 {
+                sway = math.sin(w.time * 2.0 + float(i) * 0.7 + float(k) + j.phase) * float(i) * 0.22;
+                c.blend(x - 3 + k * 2 + int(math.round(sway)), y + i, 0xffb3e4, 0.75 - float(i) * 0.07);
+            }
+        }
+        lights.push(Light { x: float(x), y: float(y), reach: 15.0, power: 0.7 });
+    }
+}
+
+// the seal is a chain of circles along its spine, so it bends the way it swims
+func paint_seal(c: &mut canvas.Canvas, w: &world.World, v: View) {
+    // it blinks in and out while nothing can hurt it
+    if w.safe > 0.0 && w.safe < 1.45 && int(w.safe * 11.0) % 2 == 0 {
+        return;
+    }
+    round = [2.7, 2.7, 2.9, 3.3, 3.5, 3.3, 2.8, 2.1, 1.5, 1.0];
+    speed = math.hypot(w.vx, w.vy);
+    mut xs: Vec[float] = Vec.new();
+    mut ys: Vec[float] = Vec.new();
+    head = across_view(w.x, v, c.w);
+    off_x = float(head) - w.spine[0].x + 0.5;
+    n = len(w.spine);
+    for i in 0..n {
+        // the back half swings, more so the faster it goes
+        k = float(i) / float(n - 1);
+        swing = math.sin(w.time * (4.0 + speed * 0.09) - k * 3.2) * k * k * (0.7 + speed * 0.022);
+        xs.push(w.spine[i].x + off_x);
+        ys.push(w.spine[i].y - v.y + swing);
+    }
+    mut fx = xs[0] - xs[2];
+    mut fy = ys[0] - ys[2];
+    d = max(0.001, math.hypot(fx, fy));
+    fx = fx / d;
+    fy = fy / d;
+    // up for the seal, the side of its face that is nearer to the sky
+    mut ux = fy;
+    mut uy = 0.0 - fx;
+    if uy > 0.0 {
+        ux = 0.0 - ux;
+        uy = 0.0 - uy;
+    }
+
+    // the flippers go behind the body
+    tail_x = xs[n - 1];
+    tail_y = ys[n - 1];
+    tx = (xs[n - 1] - xs[n - 3]) / 3.6;
+    ty = (ys[n - 1] - ys[n - 3]) / 3.6;
+    flap = math.sin(w.time * (4.0 + speed * 0.09) - 3.6) * 0.45;
+    for side in 0..2 {
+        turn = (float(side) * 2.0 - 1.0) * 0.55 + flap;
+        dx = tx * math.cos(turn) - ty * math.sin(turn);
+        dy = tx * math.sin(turn) + ty * math.cos(turn);
+        for i in 0..9 {
+            k = float(i) * 0.5;
+            put_soft(c, tail_x + dx * k, tail_y + dy * k, 0xaab6e6);
+            put_soft(c, tail_x + dx * k + 0.5, tail_y + dy * k + 0.3, 0xaab6e6);
+        }
+    }
+
+    mut low_x = c.w;
+    mut low_y = c.h;
+    mut high_x = 0;
+    mut high_y = 0;
+    for i in 0..n {
+        low_x = min(low_x, int(math.floor(xs[i])) - 5);
+        low_y = min(low_y, int(math.floor(ys[i])) - 5);
+        high_x = max(high_x, int(math.floor(xs[i])) + 6);
+        high_y = max(high_y, int(math.floor(ys[i])) + 6);
+    }
+    for py in max(low_y, 0)..min(high_y, c.h) {
+        for px in max(low_x, 0)..min(high_x, c.w) {
+            mut inside = -10.0;
+            mut light = 0.0;
+            mut which = 0;
+            for i in 0..n {
+                dx = float(px) + 0.5 - xs[i];
+                dy = float(py) + 0.5 - ys[i];
+                deep = round[i] - math.hypot(dx, dy);
+                if deep > inside {
+                    inside = deep;
+                    light = dy / round[i];
+                    which = i;
+                }
+            }
+            if inside > 0.0 {
+                mut color = 0xf7f8ff;
+                if light > 0.45 {
+                    color = 0xb7c2ef;
+                } else if light > 0.1 {
+                    color = 0xdde3fb;
+                }
+                if which > 2 && which < 8 && light < 0.0 && grain(which * 3 + int(light * 4.0), 5) & 7 == 0 {
+                    color = 0xc5cdf0;
+                }
+                if w.safe > 1.45 {
+                    color = SALMON;
+                }
+                c.set(px, py, color);
+            } else if inside > -0.8 {
+                c.blend(px, py, INK, 0.34);
+            }
+        }
+    }
+
+    // a flipper on the near side, it folds back when the seal is fast
+    row = math.sin(w.time * 3.4) * 0.5 + 0.2;
+    for i in 0..9 {
+        k = float(i) * 0.5;
+        x = xs[3] - fx * k * (0.6 + speed * 0.006) - ux * (1.2 + k * (0.75 - row * 0.4));
+        y = ys[3] - fy * k * (0.6 + speed * 0.006) - uy * (1.2 + k * (0.75 - row * 0.4));
+        put_soft(c, x, y, 0x8f9cd6);
+    }
+    // eye, nose and a bit of cheek
+    put_soft(c, xs[0] + fx * 0.6 + ux * 0.9, ys[0] + fy * 0.6 + uy * 0.9, 0x0b0d26);
+    put_soft(c, xs[0] + fx * 1.9 - ux * 0.1, ys[0] + fy * 1.9 - uy * 0.1, 0x23284f);
+    put_soft(c, xs[0] + fx * 0.3 - ux * 1.0, ys[0] + fy * 0.3 - uy * 1.0, 0xffc4ba);
+}
+
+func put_soft(c: &mut canvas.Canvas, x: float, y: float, color: int) {
+    c.set(int(math.floor(x)), int(math.floor(y)), color);
+}
+
+func paint_bubbles(c: &mut canvas.Canvas, w: &world.World, v: View) {
+    for b in w.bubbles {
+        x = across_view(b.x, v, c.w);
+        y = int(math.floor(b.y - v.y));
+        fade = max(0.0, 1.0 - b.age / b.life);
+        if b.falls {
+            c.blend(x, y, 0xffffff, 0.9);
+        } else {
+            c.blend(x, y, 0xe6ecff, 0.25 + 0.5 * fade);
+            if b.life > 3.0 {
+                c.blend(x + 1, y, 0xe6ecff, 0.3);
+            }
+        }
+    }
+    // dust that hangs in the water makes the speed visible
+    for i in 0..c.w * c.h / 420 {
+        depth = 0.55 + float(grain(i, 3) % 40) / 100.0;
+        x = math.fmod(float(grain(i, 1) % 1000) - v.x * depth, float(c.w));
+        y = math.fmod(float(grain(i, 2) % 1000) - v.y * depth + math.sin(w.time * 0.6 + float(i)) * 2.0, float(c.h));
+        px = int(if x < 0.0 { x + float(c.w) } else { x });
+        py = int(if y < 0.0 { y + float(c.h) } else { y });
+        if v.y + float(py) > 6.0 {
+            c.blend(px, py, 0xc9d5ff, 0.16);
+        }
+    }
+}
+
+// takes the light away with the depth, except near what glows
+func paint_dark(c: &mut canvas.Canvas, w: &world.World, v: View, lights: &Vec[Light]) {
+    for py in 0..c.h {
+        y = v.y + float(py);
+        day = world.daylight(y);
+        if day >= 1.0 {
+            continue;
+        }
+        for px in 0..c.w {
+            mut glow = 0.0;
+            for l in lights {
+                dy = float(py) - l.y;
+                dx = float(px) - l.x;
+                if abs(dy) < l.reach && abs(dx) < l.reach {
+                    d = math.sqrt(dx * dx + dy * dy) / l.reach;
+                    if d < 1.0 {
+                        glow = max(glow, (1.0 - d) * (1.0 - d * d) * l.power * 1.25);
+                    }
+                }
+            }
+            mut seen = day + (1.0 - day) * min(1.0, glow);
+            // in steps, a smooth ramp would change every cell of every frame
+            seen = math.floor(seen * 24.0 + canvas.dither(px + int(math.floor(v.x)), int(math.floor(y)))) / 24.0;
+            at = py * c.w + px;
+            c.px[at] = canvas.mix(0x05071a, c.px[at], seen);
+        }
+    }
+}
+
+pub func number(n: int) -> String {
+    digits = to_string(n);
+    mut out = String.new();
+    for i in 0..len(digits) {
+        if i > 0 && (len(digits) - i) % 3 == 0 {
+            out.push(",");
+        }
+        out.push(digits.slice(i, i + 1));
+    }
+    return out;
+}
+
+func paint_pops(c: &mut canvas.Canvas, w: &world.World, v: View) {
+    for p in w.pops {
+        x = across_view(p.x, v, c.w);
+        row = int(math.floor(p.y - v.y)) / 2;
+        mut words = f"+{p.amount}";
+        mut color = SNOW;
+        match p.note {
+            world.Note.Banked => {
+                words = f"+{number(p.amount)} points";
+                color = GOLD;
+            }
+            world.Note.Hurt => {
+                words = String.from("ouch");
+                color = SALMON;
+            }
+            world.Note.Gift => {
+                words = String.from("one more rewind");
+                color = GOLD;
+            }
+            _ => {}
+        }
+        // the first and last rows belong to the air and the points
+        if p.age < 1.3 && row > 3 && row < c.rows() - 3 {
+            if p.note == world.Note.Caught {
+                c.text(x - len(words) / 2, row, words, color);
+            } else {
+                c.text_over(x - len(words) / 2, row, words, color);
+            }
+        }
+    }
+}
+
+pub func scene(c: &mut canvas.Canvas, w: &world.World, view: View) {
+    mut v = view;
+    if w.shake > 0.0 {
+        v.x += math.sin(w.time * 71.0) * w.shake * 2.2;
+        v.y += math.sin(w.time * 57.0) * w.shake * 1.6;
+    }
+    v = View { x: math.floor(v.x), y: math.floor(v.y) };
+    c.clear_text();
+    mut lights: Vec[Light] = Vec.new();
+    head = across_view(w.x, v, c.w);
+    lights.push(Light { x: float(head), y: w.y - v.y, reach: 58.0, power: 1.0 });
+    paint_sea(c, w, v);
+    paint_floor(c, w, v);
+    paint_jellies(c, w, v, &mut lights);
+    paint_fish(c, w, v, &mut lights);
+    paint_sharks(c, w, v);
+    paint_seal(c, w, v);
+    paint_ice(c, w, v);
+    paint_bubbles(c, w, v);
+    paint_dark(c, w, v, &lights);
+    paint_pops(c, w, v);
+}
+
+// the picture while time runs backwards: pale, with torn lines
+pub func rewound(c: &mut canvas.Canvas, time: float) {
+    for y in 0..c.h {
+        tear = if grain(y / 3, int(time * 30.0)) % 9 == 0 { grain(y / 3, 1) % 7 - 3 } else { 0 };
+        mut row: Vec[int] = Vec.new();
+        for x in 0..c.w {
+            row.push(c.px[y * c.w + max(0, min(c.w - 1, x + tear))]);
+        }
+        for x in 0..c.w {
+            color = row[x];
+            gray = (((color >> 16) & 255) * 3 + ((color >> 8) & 255) * 5 + (color & 255) * 2) / 10;
+            pale = canvas.mix(color, canvas.rgb(gray, gray, min(255, gray + 30)), 0.72);
+            c.px[y * c.w + x] = if y % 4 == 0 { canvas.mix(pale, INK, 0.18) } else { pale };
+        }
+    }
+}
+
+// a round hole that closes on the seal and opens again between two games. open goes from 0 to 1
+pub func iris(c: &mut canvas.Canvas, x: float, y: float, open: float) {
+    reach = open * math.hypot(float(c.w), float(c.h));
+    for py in 0..c.h {
+        for px in 0..c.w {
+            if math.hypot(float(px) - x, float(py) - y) > reach {
+                c.px[py * c.w + px] = INK;
+            }
+        }
+    }
+}
