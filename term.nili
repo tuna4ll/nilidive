@@ -1,0 +1,160 @@
+// the terminal: keys and its size come in, frames go out
+import std.os;
+
+extern func read(fd: i32, data: *u8, count: uint) -> int;
+extern func write(fd: i32, data: *u8, count: uint) -> int;
+extern func usleep(us: u32) -> i32;
+
+pub enum Key {
+    Up,
+    Down,
+    Left,
+    Right,
+    Dash,
+    Rewind,
+    Pause,
+    Enter,
+    Quit,
+    // columns, rows
+    Size(int, int),
+    // the window lost the focus
+    Away,
+}
+
+// alternate screen, no cursor, no wrapping at the edge, tell us about focus
+pub OPEN = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1004h\x1b[2J";
+// goes to the far corner and asks where that is, so no os specific call is needed
+pub ASK_SIZE = "\x1b[9999;9999H\x1b[6n";
+
+// what was typed since the last time, without waiting
+pub ikwid func read_bytes() -> Vec[u8] {
+    mut buffer: Vec[u8] = Vec.new();
+    for i in 0..256 {
+        buffer.push(0);
+    }
+    got = read(0, buffer.as_ptr(), 256);
+    while len(buffer) > max(got, 0) {
+        buffer.pop();
+    }
+    return buffer;
+}
+
+// false when the terminal is gone
+pub ikwid func send(text: &String) -> bool {
+    bytes = text.bytes();
+    mut done = 0;
+    while done < len(bytes) {
+        n = write(1, bytes.as_ptr().offset(done), uint(len(bytes) - done));
+        if n <= 0 {
+            return false;
+        }
+        done += n;
+    }
+    return true;
+}
+
+pub ikwid func sleep_ms(ms: int) {
+    if ms > 0 {
+        usleep(u32(ms * 1000));
+    }
+}
+
+func letter(b: u8) -> Option[Key] {
+    match char(b) {
+        'w' | 'W' | 'k' => { return Some(Key.Up); }
+        's' | 'S' | 'j' => { return Some(Key.Down); }
+        'a' | 'A' | 'h' => { return Some(Key.Left); }
+        'd' | 'D' | 'l' => { return Some(Key.Right); }
+        ' ' => { return Some(Key.Dash); }
+        'u' | 'U' | 'z' | 'Z' => { return Some(Key.Rewind); }
+        'p' | 'P' => { return Some(Key.Pause); }
+        'q' | 'Q' => { return Some(Key.Quit); }
+        '\n' | '\r' => { return Some(Key.Enter); }
+        _ => {}
+    }
+    // ctrl c and ctrl d
+    if b == 3 || b == 4 {
+        return Some(Key.Quit);
+    }
+    return None;
+}
+
+// what an escape sequence means: its numbers, and the letter it ends with
+func sequence(numbers: &Vec[int], last: u8) -> Option[Key] {
+    match char(last) {
+        'A' => { return Some(Key.Up); }
+        'B' => { return Some(Key.Down); }
+        'C' => { return Some(Key.Right); }
+        'D' => { return Some(Key.Left); }
+        'O' => { return Some(Key.Away); }
+        'R' => {
+            if len(numbers) == 2 {
+                return Some(Key.Size(numbers[1], numbers[0]));
+            }
+        }
+        _ => {}
+    }
+    return None;
+}
+
+// rest keeps a sequence that has only half arrived, for the next call
+pub func keys(rest: &mut Vec[u8], typed: &Vec[u8]) -> Vec[Key] {
+    mut b = rest.clone();
+    rest.clear();
+    for t in typed {
+        b.push(t);
+    }
+    mut out: Vec[Key] = Vec.new();
+    mut i = 0;
+    while i < len(b) {
+        if b[i] != 27 {
+            if let Some(k) = letter(b[i]) {
+                out.push(k);
+            }
+            i += 1;
+            continue;
+        }
+        // the rest of a sequence may still be on its way. when nothing comes, it was the key
+        if i + 1 >= len(b) && len(typed) > 0 {
+            rest.push(27);
+            break;
+        }
+        if i + 1 >= len(b) || (b[i + 1] != u8(int('[')) && b[i + 1] != u8(int('O'))) {
+            out.push(Key.Pause);
+            i += 1;
+            continue;
+        }
+        mut at = i + 2;
+        mut numbers: Vec[int] = Vec.new();
+        mut number = -1;
+        while at < len(b) && (b[at] < 64 || b[at] > 126) {
+            if b[at] >= 48 && b[at] <= 57 {
+                number = min(max(number, 0) * 10 + int(b[at]) - 48, 100000);
+            } else if number >= 0 {
+                numbers.push(number);
+                number = -1;
+            }
+            at += 1;
+        }
+        if at >= len(b) {
+            while i < len(b) && at - i < 32 {
+                rest.push(b[i]);
+                i += 1;
+            }
+            break;
+        }
+        if number >= 0 {
+            numbers.push(number);
+        }
+        if let Some(k) = sequence(&numbers, b[at]) {
+            out.push(k);
+        }
+        i = at + 1;
+    }
+    return out;
+}
+
+pub func has_truecolor() -> bool {
+    color = os.env("COLORTERM").unwrap_or(String.new());
+    return color == "truecolor" || color == "24bit";
+}

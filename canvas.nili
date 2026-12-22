@@ -1,0 +1,258 @@
+// a picture with two pixels in each terminal cell, and text on top. flush turns what changed into escape codes
+import std.math;
+
+pub struct Canvas {
+    w: int,
+    // always even
+    h: int,
+    px: Vec[int],
+    // one for each cell: the letter on it, 0 for none, and its color
+    letters: Vec[int],
+    inks: Vec[int],
+    // what the terminal shows now
+    old_letter: Vec[int],
+    old_ink: Vec[int],
+    old_paper: Vec[int],
+    truecolor: bool,
+}
+
+pub func rgb(r: int, g: int, b: int) -> int {
+    return (r << 16) | (g << 8) | b;
+}
+
+pub func mix(a: int, b: int, amount: float) -> int {
+    k = int(max(0.0, min(1.0, amount)) * 256.0);
+    r = ((a >> 16) & 255) * (256 - k) + ((b >> 16) & 255) * k;
+    g = ((a >> 8) & 255) * (256 - k) + ((b >> 8) & 255) * k;
+    l = (a & 255) * (256 - k) + (b & 255) * k;
+    return ((r >> 8) << 16) | ((g >> 8) << 8) | (l >> 8);
+}
+
+// 0 to 15 in a pattern that looks even, for steps between two shades
+BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+pub func dither(x: int, y: int) -> float {
+    return (float(BAYER[(y & 3) * 4 + (x & 3)]) + 0.5) / 16.0;
+}
+
+func filled(n: int, value: int) -> Vec[int] {
+    mut v: Vec[int] = Vec.new();
+    for i in 0..n {
+        v.push(value);
+    }
+    return v;
+}
+
+pub func new(columns: int, rows: int, truecolor: bool) -> Canvas {
+    cells = columns * rows;
+    return Canvas {
+        w: columns,
+        h: rows * 2,
+        px: filled(cells * 2, 0),
+        letters: filled(cells, 0),
+        inks: filled(cells, 0),
+        old_letter: filled(cells, -1),
+        old_ink: filled(cells, -1),
+        old_paper: filled(cells, -1),
+        truecolor: truecolor,
+    };
+}
+
+// the nearest of the 256 colors: the 6 steps of the cube are not even, and grays have a ramp of their own
+func cube_step(v: int) -> int {
+    if v < 48 {
+        return 0;
+    }
+    if v < 115 {
+        return 1;
+    }
+    return (v - 35) / 40;
+}
+
+func distance(a: int, r: int, g: int, b: int) -> int {
+    dr = ((a >> 16) & 255) - r;
+    dg = ((a >> 8) & 255) - g;
+    db = (a & 255) - b;
+    return dr * dr + dg * dg + db * db;
+}
+
+// each part of the color a bit up or down. amount goes from 0 to 1
+func shift(color: int, amount: float) -> int {
+    by = int((amount - 0.5) * 38.0);
+    r = max(0, min(255, ((color >> 16) & 255) + by));
+    g = max(0, min(255, ((color >> 8) & 255) + by));
+    b = max(0, min(255, (color & 255) + by));
+    return rgb(r, g, b);
+}
+
+pub func nearest(color: int) -> int {
+    steps = [0, 95, 135, 175, 215, 255];
+    r = cube_step((color >> 16) & 255);
+    g = cube_step((color >> 8) & 255);
+    b = cube_step(color & 255);
+    gray = max(0, min(23, (((color >> 16) & 255) + ((color >> 8) & 255) + (color & 255) - 24 + 15) / 30));
+    level = 8 + gray * 10;
+    if distance(color, level, level, level) < distance(color, steps[r], steps[g], steps[b]) {
+        return 232 + gray;
+    }
+    return 16 + 36 * r + 6 * g + b;
+}
+
+func push_color(out: &mut String, what: str, color: int, truecolor: bool) {
+    out.push("\x1b[");
+    out.push(what);
+    if truecolor {
+        out.push("8;2;");
+        out.push(to_string((color >> 16) & 255));
+        out.push(";");
+        out.push(to_string((color >> 8) & 255));
+        out.push(";");
+        out.push(to_string(color & 255));
+    } else {
+        out.push("8;5;");
+        out.push(to_string(color));
+    }
+    out.push("m");
+}
+
+impl Canvas {
+    func columns(&self) -> int {
+        return self.w;
+    }
+
+    func rows(&self) -> int {
+        return self.h / 2;
+    }
+
+    func set(mut self, x: int, y: int, color: int) {
+        if x >= 0 && y >= 0 && x < self.w && y < self.h {
+            self.px[y * self.w + x] = color;
+        }
+    }
+
+    func blend(mut self, x: int, y: int, color: int, amount: float) {
+        if x >= 0 && y >= 0 && x < self.w && y < self.h {
+            at = y * self.w + x;
+            self.px[at] = mix(self.px[at], color, amount);
+        }
+    }
+
+    func clear_text(mut self) {
+        for i in 0..len(self.letters) {
+            self.letters[i] = 0;
+        }
+    }
+
+    // text starting at a cell, cut off at the edge
+    func text(mut self, column: int, row: int, words: str, color: int) {
+        if row < 0 || row >= self.rows() {
+            return;
+        }
+        mut x = column;
+        for ch in words.chars() {
+            if x >= 0 && x < self.w {
+                self.letters[row * self.w + x] = int(ch);
+                self.inks[row * self.w + x] = color;
+            }
+            x += 1;
+        }
+    }
+
+    func text_center(mut self, row: int, words: str, color: int) {
+        self.text_over((self.w - len(words.chars())) / 2, row, words, color);
+    }
+
+    // the same on a shadow, for words over a picture that moves
+    func text_over(mut self, column: int, row: int, words: str, color: int) {
+        n = len(words.chars());
+        for y in row * 2 - 1..row * 2 + 3 {
+            for x in column - 1..column + n + 1 {
+                self.blend(x, y, 0x080a1f, if y == row * 2 - 1 || y == row * 2 + 2 { 0.2 } else { 0.62 });
+            }
+        }
+        self.text(column, row, words, color);
+    }
+
+    // a dark sheet to read text on, with round corners. in cells
+    func panel(mut self, column: int, row: int, width: int, height: int, color: int, amount: float) {
+        for y in row * 2..(row + height) * 2 {
+            for x in column..column + width {
+                dx = min(x - column, column + width - 1 - x);
+                dy = min(y - row * 2, (row + height) * 2 - 1 - y);
+                if dx + dy >= 2 {
+                    self.blend(x, y, color, amount);
+                }
+            }
+        }
+    }
+
+    // the terminal was cleared or changed its size, so everything has to be sent again
+    func forget(mut self) {
+        for i in 0..len(self.old_letter) {
+            self.old_letter[i] = -1;
+        }
+    }
+
+    // the codes that turn the last frame into this one
+    func flush(mut self) -> String {
+        mut out = String.from("\x1b[?2026h");
+        mut ink_now = -1;
+        mut paper_now = -1;
+        for row in 0..self.rows() {
+            mut cursor = -1;
+            for x in 0..self.w {
+                cell = row * self.w + x;
+                mut top = self.px[row * 2 * self.w + x];
+                mut bottom = self.px[(row * 2 + 1) * self.w + x];
+                mut letter = self.letters[cell];
+                if letter > 0 {
+                    bottom = mix(top, bottom, 0.5);
+                    top = self.inks[cell];
+                }
+                if !self.truecolor {
+                    // a pattern of two near colors looks closer to the real one than either of them
+                    if letter == 0 {
+                        top = nearest(shift(top, dither(x, row * 2)));
+                        bottom = nearest(shift(bottom, dither(x, row * 2 + 1)));
+                    } else {
+                        top = nearest(top);
+                        bottom = nearest(bottom);
+                    }
+
+                }
+                if letter == 0 {
+                    if top == bottom {
+                        letter = int(' ');
+                    } else {
+                        letter = int('▀');
+                    }
+                }
+                // a space has no ink, so any will do
+                if letter == int(' ') {
+                    top = -1;
+                }
+                if self.old_letter[cell] == letter && self.old_ink[cell] == top && self.old_paper[cell] == bottom {
+                    continue;
+                }
+                self.old_letter[cell] = letter;
+                self.old_ink[cell] = top;
+                self.old_paper[cell] = bottom;
+                if cursor != x {
+                    out.push(f"\x1b[{row + 1};{x + 1}H");
+                }
+                cursor = x + 1;
+                if top >= 0 && top != ink_now {
+                    push_color(&mut out, "3", top, self.truecolor);
+                    ink_now = top;
+                }
+                if bottom != paper_now {
+                    push_color(&mut out, "4", bottom, self.truecolor);
+                    paper_now = bottom;
+                }
+                out.push_char(char(letter));
+            }
+        }
+        out.push("\x1b[?2026l");
+        return out;
+    }
+}
