@@ -8,16 +8,14 @@ Fish only count once you are back at the surface, and the more you bring up in o
 
 ## Play
 
-You need [Nili](https://www.nili-lang.org) 0.5.2 or newer.
-
 ```
-git clone https://github.com/tuna4ll/sealdive
-cd sealdive
-nili build main.nili -o nili-dive -O2
-./nili-dive
+curl -fsSL https://raw.githubusercontent.com/tuna4ll/nilidive/main/install.sh | sh
+nili-dive
 ```
 
-It runs on Linux and macOS, and in WSL on Windows. The window needs at least 56 columns and 18 rows. A terminal with true color looks best, with 256 colors it works too.
+That puts one file into `~/.local/bin`. You can also take it from the [releases](https://github.com/tuna4ll/nilidive/releases) yourself. There are downloads for Linux on x86_64 and for Macs with Apple silicon.
+
+On Windows it runs in WSL. The window needs at least 56 columns and 18 rows. A terminal with true color looks best, with 256 colors it works too.
 
 | key | |
 |---|---|
@@ -28,6 +26,16 @@ It runs on Linux and macOS, and in WSL on Windows. The window needs at least 56 
 | q | quit |
 
 Your best score is kept in `~/.nili-dive`.
+
+## Build it yourself
+
+You need [Nili](https://www.nili-lang.org) 0.5.2 or newer.
+
+```
+git clone https://github.com/tuna4ll/nilidive
+cd nilidive
+nili build main.nili -o nili-dive -O2
+```
 
 ## Code
 
