@@ -1,0 +1,151 @@
+// nili test tests.nili
+import canvas;
+import draw;
+import std.math;
+import term;
+import world;
+
+func expect(ok: bool, why: str) {
+    if !ok {
+        panic(why);
+    }
+}
+
+func typed(words: str) -> String {
+    mut rest: Vec[u8] = Vec.new();
+    return f"{term.keys(&mut rest, &String.from(words).bytes())}";
+}
+
+func test_keys() {
+    expect(typed("w\x1b[A\x1bOB d") == "[Up, Up, Down, Dash, Right]", typed("w\x1b[A\x1bOB d"));
+    expect(typed("\x1b[36;120R") == "[Size(120, 36)]", "size");
+    expect(typed("\x1b[1;5C") == "[Right]", "with ctrl held");
+    expect(typed("\x03") == "[Quit]", "ctrl c");
+    expect(typed("ğ€\x1b[O\x1b[I") == "[Away]", "focus and letters it does not know");
+    expect(typed("\x1b[99999999999999999999R") == "[]", "a number that is too long");
+}
+
+func test_keys_in_parts() {
+    mut rest: Vec[u8] = Vec.new();
+    none: Vec[u8] = Vec.new();
+    expect(len(term.keys(&mut rest, &String.from("\x1b").bytes())) == 0, "waits for the rest");
+    expect(f"{term.keys(&mut rest, &String.from("[").bytes())}" == "[]", "still waits");
+    expect(f"{term.keys(&mut rest, &String.from("A").bytes())}" == "[Up]", "then it is an arrow");
+    term.keys(&mut rest, &String.from("\x1b").bytes());
+    expect(f"{term.keys(&mut rest, &none)}" == "[Pause]", "nothing came, so it was escape");
+}
+
+func test_flush_sends_only_changes() {
+    mut c = canvas.new(10, 4, true);
+    first = c.flush();
+    expect(first.contains("\x1b[48;2;0;0;0m"), "paints everything once");
+    same = c.flush();
+    expect(same == "\x1b[?2026h\x1b[?2026l", "then nothing");
+    c.set(3, 2, 0xff0000);
+    c.text(0, 3, "é!", 0x00ff00);
+    after = c.flush();
+    expect(after.contains("\x1b[2;4H\x1b[38;2;255;0;0m\x1b[48;2;0;0;0m▀"), "one pixel");
+    expect(after.contains("é!"), "text");
+}
+
+func test_nearest() {
+    expect(canvas.nearest(0) == 16, "black");
+    expect(canvas.nearest(0xffffff) == 231, "white");
+    expect(canvas.nearest(0xff0000) == 196, "red");
+    expect(canvas.nearest(0x808080) == 244, "gray");
+}
+
+func test_same_seed_same_game() {
+    mut a = world.new(7);
+    mut b = world.new(7);
+    for i in 0..3000 {
+        orders = a.autopilot();
+        a.step(orders);
+        b.step(orders);
+    }
+    expect(f"{a}" == f"{b}", "two games went apart");
+}
+
+func test_rewind_is_exact() {
+    mut a = world.new(11);
+    for i in 0..900 {
+        a.step(a.copy().autopilot());
+    }
+    mut b = a.copy();
+    expect(f"{a}" == f"{b}", "a copy is not the same");
+    for i in 0..900 {
+        a.step(a.copy().autopilot());
+    }
+    for i in 0..900 {
+        b.step(b.copy().autopilot());
+    }
+    expect(f"{a}" == f"{b}", "the copy forgot something");
+}
+
+func test_points_count_at_the_surface() {
+    mut w = world.new(3);
+    w.y = 40.0;
+    w.haul = 100;
+    w.caught = 9;
+    w.fish.clear();
+    w.step(world.none());
+    expect(w.score == 0 && w.haul == 100, "not yet");
+    w.y = 0.5;
+    w.vy = 0.0;
+    w.step(world.none());
+    expect(w.score == 300 && w.haul == 0, f"times 3 for 9 fish, got {w.score}");
+}
+
+func test_air_runs_out() {
+    mut w = world.new(3);
+    mut steps = 0;
+    down = world.Orders { x: 0, y: 1, dash: false };
+    while !w.over && steps < 6000 {
+        w.step(down);
+        steps += 1;
+    }
+    expect(w.over && w.air == 0.0, "never out of breath");
+    expect(steps > 60 * 10, f"{steps} steps are not enough for a dive");
+}
+
+func test_across_goes_the_short_way() {
+    expect(abs(world.across(10.0, 590.0) + 20.0) < 0.001, "left over the edge");
+    expect(abs(world.across(-700.0, 510.0) - 10.0) < 0.001, "after some rounds");
+}
+
+func test_any_size() {
+    sizes = [1, 1, 2, 9, 9, 2, 56, 18, 80, 24, 300, 90];
+    mut w = world.new(5);
+    for i in 0..600 {
+        w.step(w.copy().autopilot());
+    }
+    for i in 0..len(sizes) / 2 {
+        mut c = canvas.new(sizes[2 * i], sizes[2 * i + 1], i % 2 == 0);
+        for y in 0..14 {
+            w.y = float(y * 20) - 14.0;
+            v = draw.follow(draw.View { x: 0.0, y: 0.0 }, &w, c.w, c.h, 0.46, true);
+            draw.scene(&mut c, &w, v);
+            draw.rewound(&mut c, w.time);
+            draw.iris(&mut c, 3.0, 3.0, 0.3);
+            c.panel(-3, -3, 40, 40, 0, 0.5);
+            c.text_center(0, "longer than one column", 0);
+            c.flush();
+        }
+    }
+}
+
+func test_long_games() {
+    for seed in 0..12 {
+        mut w = world.new(seed);
+        mut steps = 0;
+        while !w.over && steps < 60 * 240 {
+            o = w.autopilot();
+            w.step(o);
+            steps += 1;
+            expect(w.air >= 0.0 && w.air <= 1.0, "air");
+            expect(!math.is_nan(w.x) && !math.is_nan(w.y) && w.y > -80.0 && w.y < world.FLOOR, f"the seal is at {w.y}");
+            expect(len(w.fish) < 100 && len(w.bubbles) <= 160, "too much in the sea");
+        }
+        expect(w.score > 0, f"seed {seed} caught nothing");
+    }
+}
