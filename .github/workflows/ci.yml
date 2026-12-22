@@ -1,0 +1,48 @@
+name: ci
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+env:
+  NILI: v0.5.2
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-22.04, name: linux-x86_64, flags: -static -lm }
+          - { os: macos-latest, name: macos-arm64, flags: "" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: get nili
+        run: |
+          curl -fsSL https://github.com/nili-lang/nili/releases/download/$NILI/nili-$NILI-${{ matrix.name }}.tar.gz | tar xz
+          echo "$PWD/nili-$NILI-${{ matrix.name }}" >> $GITHUB_PATH
+      - run: nili test tests.nili
+      - run: nili build main.nili -o nili-dive -O2 ${{ matrix.flags }}
+      - name: play a few seconds
+        run: python3 smoke.py ./nili-dive
+      - run: tar czf nili-dive-${{ matrix.name }}.tar.gz nili-dive LICENSE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: nili-dive-*.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --title "Nili Dive $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
