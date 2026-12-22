@@ -1,0 +1,555 @@
+// nili dive: a seal, a sea and one breath of air
+import canvas;
+import draw;
+import std.math;
+import std.os;
+import std.random;
+import term;
+import world;
+
+REWINDS = 3;
+// a snapshot every 3 steps, 80 of them are 4 seconds
+KEEP = 80;
+SMALL_W = 56;
+SMALL_H = 18;
+
+enum Screen {
+    Title,
+    Playing,
+    Paused,
+    Rewinding,
+    Ended,
+}
+
+struct Game {
+    screen: Screen,
+    sea: world.World,
+    view: draw.View,
+    past: Vec[world.World],
+    rewinds: int,
+    // the highest gift that was handed out, so a rewind does not earn it twice
+    given: int,
+    best: int,
+    new_best: bool,
+    orders: world.Orders,
+    ticks: int,
+    // the round hole between two games: 1 is open. below 0 it closes, and a new game starts behind it
+    open: float,
+    closing: bool,
+    since: float,
+    done: bool,
+}
+
+func best_path() -> String {
+    home = os.env("HOME").unwrap_or(String.from("."));
+    return f"{home}/.nili-dive";
+}
+
+func load_best() -> int {
+    match read_file(best_path()) {
+        Ok(words) => { return max(0, parse_int(words.trim()).unwrap_or(0)); }
+        Err(_) => { return 0; }
+    }
+}
+
+func new_game(best: int) -> Game {
+    return Game {
+        screen: Screen.Title,
+        sea: world.new(os.now_ms()),
+        view: draw.View { x: -60.0, y: -20.0 },
+        past: Vec.new(),
+        rewinds: REWINDS,
+        given: 0,
+        best: best,
+        new_best: false,
+        orders: world.none(),
+        ticks: 0,
+        open: 0.0,
+        closing: false,
+        since: 0.0,
+        done: false,
+    };
+}
+
+impl Game {
+    // behind the title the seal swims lower, so it stays clear of the words
+    func place(&self) -> float {
+        return if self.screen == Screen.Title { 0.66 } else { 0.46 };
+    }
+
+    func start(mut self) {
+        self.sea = world.new(self.sea.dice.below(1000000000));
+        self.past.clear();
+        self.rewinds = REWINDS;
+        self.given = 0;
+        self.new_best = false;
+        self.orders = world.none();
+        self.screen = Screen.Playing;
+        self.since = 0.0;
+    }
+
+    func keep_best(mut self) {
+        if self.screen != Screen.Title && self.sea.score > self.best {
+            self.best = self.sea.score;
+            self.new_best = true;
+            // when it can not be written only the record is lost
+            write_file(best_path(), f"{self.best}\n");
+        }
+    }
+
+    func rewind(mut self) {
+        if self.rewinds > 0 && len(self.past) > 0 {
+            self.rewinds -= 1;
+            self.screen = Screen.Rewinding;
+        }
+    }
+
+    func press(mut self, key: &term.Key) {
+        if let term.Key.Quit = key {
+            // out of a game it goes to the title first
+            if self.screen == Screen.Title || self.screen == Screen.Ended || self.screen == Screen.Paused {
+                self.keep_best();
+                self.done = true;
+            } else {
+                self.screen = Screen.Paused;
+            }
+            return;
+        }
+        if self.closing {
+            return;
+        }
+        match self.screen {
+            Screen.Title => {
+                if let term.Key.Enter = key {
+                    self.closing = true;
+                }
+                if let term.Key.Dash = key {
+                    self.closing = true;
+                }
+            }
+            Screen.Playing => {
+                match key {
+                    term.Key.Up => { self.orders.y = -1; }
+                    term.Key.Down => { self.orders.y = 1; }
+                    term.Key.Left => { self.orders.x = -1; }
+                    term.Key.Right => { self.orders.x = 1; }
+                    term.Key.Dash => { self.orders.dash = true; }
+                    term.Key.Rewind => { self.rewind(); }
+                    term.Key.Pause | term.Key.Away => { self.screen = Screen.Paused; }
+                    _ => {}
+                }
+            }
+            Screen.Paused => {
+                match key {
+                    term.Key.Enter | term.Key.Pause | term.Key.Dash => { self.screen = Screen.Playing; }
+                    _ => {}
+                }
+            }
+            Screen.Ended => {
+                // keys from the last second of the game should not close this at once
+                if self.since > 0.5 {
+                    match key {
+                        term.Key.Enter => { self.closing = true; }
+                        term.Key.Rewind => { self.rewind(); }
+                        _ => {}
+                    }
+                }
+            }
+            Screen.Rewinding => {}
+        }
+    }
+
+    // one sixtieth of a second
+    func tick(mut self) {
+        self.ticks += 1;
+        self.since += world.STEP;
+        if self.closing {
+            self.open -= world.STEP * 3.0;
+            if self.open <= 0.0 {
+                self.open = 0.0;
+                self.closing = false;
+                self.start();
+                self.view.x = self.sea.x - 1000.0;
+            }
+        } else {
+            self.open = min(1.0, self.open + world.STEP * 1.8);
+        }
+        match self.screen {
+            Screen.Title => {
+                orders = self.sea.autopilot();
+                self.sea.step(orders);
+                if self.sea.over {
+                    self.sea = world.new(self.ticks);
+                    self.view.x = self.sea.x - 1000.0;
+                    self.open = 0.0;
+                }
+            }
+            Screen.Playing => {
+                if self.ticks % 3 == 0 {
+                    self.past.push(self.sea.copy());
+                    if len(self.past) > KEEP {
+                        self.past.remove(0);
+                    }
+                }
+                self.sea.step(self.orders);
+                self.orders = world.none();
+                if self.sea.gifts > 0 {
+                    self.sea.gifts = 0;
+                    if self.sea.next_gift > self.given {
+                        self.given = self.sea.next_gift;
+                        self.rewinds = min(5, self.rewinds + 1);
+                    }
+                }
+                if self.sea.over {
+                    self.screen = Screen.Ended;
+                    self.since = 0.0;
+                }
+            }
+            Screen.Rewinding => {
+                if let Some(before) = self.past.pop() {
+                    self.sea = before;
+                }
+                if len(self.past) == 0 {
+                    self.sea.safe = max(self.sea.safe, 1.2);
+                    self.orders = world.none();
+                    self.screen = Screen.Playing;
+                }
+            }
+            Screen.Ended => {
+                self.sea.step(world.none());
+                self.keep_best();
+            }
+            Screen.Paused => {}
+        }
+    }
+}
+
+// the letters of NILI DVE, five wide, seven high, a row in each number
+SHAPES = [
+    [17, 25, 21, 19, 17, 17, 17],
+    [14, 4, 4, 4, 4, 4, 14],
+    [16, 16, 16, 16, 16, 16, 31],
+    [14, 4, 4, 4, 4, 4, 14],
+    [30, 17, 17, 17, 17, 17, 30],
+    [17, 17, 17, 17, 17, 10, 4],
+    [31, 16, 16, 30, 16, 16, 31]
+];
+
+func paint_logo(c: &mut canvas.Canvas, top: int, time: float) {
+    word = [0, 1, 2, 3, -1, 4, 1, 5, 6];
+    // an I is narrow, so each letter says how wide it is
+    wide = [5, 3, 5, 3, 5, 5, 5];
+    first = [0, 1, 0, 1, 0, 0, 0];
+    mut total = 0;
+    for l in word {
+        total += if l < 0 { 4 } else { wide[l] + 1 };
+    }
+    size = max(1, min(3, c.w * 3 / 4 / total));
+    mut x = (c.w - (total - 1) * size) / 2;
+    for i in 0..len(word) {
+        l = word[i];
+        if l < 0 {
+            x += 4 * size;
+            continue;
+        }
+        bob = int(math.round(math.sin(time * 1.7 - float(i) * 0.55) * 0.75 * float(size)));
+        for shadow in 0..2 {
+            for row in 0..7 {
+                for column in 0..wide[l] {
+                    if (SHAPES[l][row] >> (4 - column - first[l])) & 1 == 0 {
+                        continue;
+                    }
+                    for sy in 0..size {
+                        for sx in 0..size {
+                            px = x + column * size + sx;
+                            py = top + row * size + sy + bob;
+                            if shadow == 0 {
+                                c.blend(px + 1, py + 1, draw.INK, 0.55);
+                                c.blend(px, py + 1, draw.INK, 0.35);
+                            } else {
+                                c.set(px, py, canvas.mix(0xffffff, 0xb9c5fb, float(row * size + sy) / float(7 * size) * 0.9));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        x += (wide[l] + 1) * size;
+    }
+}
+
+// darker towards an edge, so words are readable there over anything
+func shade_edge(c: &mut canvas.Canvas, from_top: bool, high: int, amount: float) {
+    for i in 0..min(high, c.h) {
+        y = if from_top { i } else { c.h - 1 - i };
+        for x in 0..c.w {
+            c.blend(x, y, draw.INK, amount * (1.0 - float(i) / float(high)));
+        }
+    }
+}
+
+func paint_keys(c: &mut canvas.Canvas, column: int, row: int, keys: []str, what: []str) {
+    for i in 0..len(keys) {
+        c.text(column + 13 - len(keys[i]), row + i, keys[i], draw.SNOW);
+        c.text(column + 16, row + i, what[i], draw.ICE);
+    }
+}
+
+func paint_title(c: &mut canvas.Canvas, g: &Game) {
+    shade_edge(c, true, c.h / 2, 0.22);
+    shade_edge(c, false, 26, 0.75);
+    rows = c.rows();
+    top = max(3, c.h / 7);
+    paint_logo(c, top, g.since);
+    size = max(1, min(3, c.w * 3 / 4 / 45));
+    line = (top + 7 * size) / 2 + 2;
+    c.text_center(line, "Catch fish. They count once you are back up for air.", draw.SNOW);
+    if g.best > 0 {
+        c.text_center(line + 1, f"Your best is {draw.number(g.best)}", draw.GOLD);
+    }
+    column = c.w / 2 - 17;
+    names = ["arrows, wasd", "space", "u", "p"];
+    what = ["swim", "dash", "rewind 4 seconds", "pause"];
+    c.panel(column + 2, rows - 9, 32, 6, draw.INK, 0.62);
+    paint_keys(c, column + 2, rows - 8, names[0..4], what[0..4]);
+    if int(g.since * 1.6) % 4 != 3 {
+        c.text_center(rows - 3, "Press Enter to dive", draw.GOLD);
+    }
+    c.text_center(rows - 2, "q quits", draw.ICE);
+}
+
+func paint_bar(c: &mut canvas.Canvas, column: int, row: int, wide: int, part: float, color: int) {
+    full = part * float(wide);
+    for x in 0..wide {
+        much = max(0.0, min(1.0, full - float(x)));
+        for y in 0..2 {
+            c.blend(column + x, row * 2 + y, draw.INK, 0.6);
+            c.blend(column + x, row * 2 + y, if y == 0 { canvas.mix(color, 0xffffff, 0.35) } else { color }, much);
+        }
+    }
+}
+
+func plural(n: int, one: str, many: str) -> String {
+    return if n == 1 { f"1 {one}" } else { f"{n} {many}" };
+}
+
+func paint_hud(c: &mut canvas.Canvas, g: &Game) {
+    shade_edge(c, true, 9, 0.6);
+    shade_edge(c, false, 6, 0.6);
+    air = g.sea.air;
+    mut color = draw.ICE;
+    if air < 0.25 {
+        color = draw.SALMON;
+        // the edges of the picture beat like a heart
+        beat = (0.5 + 0.5 * math.sin(g.sea.time * 9.0)) * (0.25 - air) * 3.2;
+        for y in 0..c.h {
+            for x in 0..c.w {
+                near = min(min(x, c.w - 1 - x) / 2, min(y, c.h - 1 - y));
+                if near < 5 {
+                    c.blend(x, y, 0xff5a4a, beat * (1.0 - float(near) / 5.0));
+                }
+            }
+        }
+    } else if air < 0.5 {
+        color = draw.GOLD;
+    }
+    wide = min(30, c.w / 4);
+    c.text(2, 1, "Air", draw.SNOW);
+    paint_bar(c, 6, 1, wide, air, color);
+    score = f"{draw.number(g.sea.score)} points";
+    c.text_over(c.w - 2 - len(score), 1, score, draw.SNOW);
+    if g.sea.haul > 0 {
+        times = world.multiplier(g.sea.caught);
+        mut words = f"{draw.number(g.sea.haul)} on board";
+        if times > 1 {
+            words = f"{draw.number(g.sea.haul)} on board, times {times}";
+        }
+        c.text_over(c.w - 2 - len(words), 2, words, draw.GOLD);
+    }
+    c.text_over(2, c.rows() - 2, f"{int(max(0.0, g.sea.y) / 2.0)} m deep", draw.ICE);
+    left = plural(g.rewinds, "rewind", "rewinds");
+    c.text_over(c.w - 2 - len(left), c.rows() - 2, left, if g.rewinds > 0 { draw.ICE } else { draw.SALMON });
+    if g.sea.dives == 0 && g.sea.haul > 0 && air < 0.6 {
+        c.text_center(c.rows() - 2, "Swim up to breathe and keep the points", draw.SNOW);
+    } else if air < 0.25 {
+        c.text_center(c.rows() - 2, "Up, now", draw.SALMON);
+    }
+}
+
+func paint_line(c: &mut canvas.Canvas, column: int, row: int, wide: int, name: str, value: str, color: int) {
+    c.text(column, row, name, draw.ICE);
+    c.text(column + wide - len(value), row, value, color);
+}
+
+func paint_paused(c: &mut canvas.Canvas) {
+    column = c.w / 2 - 15;
+    row = c.rows() / 2 - 5;
+    c.panel(column, row, 30, 9, draw.INK, 0.86);
+    c.text(c.w / 2 - 3, row + 1, "Paused", draw.SNOW);
+    names = ["Enter", "arrows, wasd", "space", "u", "q"];
+    what = ["go on", "swim", "dash", "rewind", "quit"];
+    paint_keys(c, column + 2, row + 3, names[0..5], what[0..5]);
+}
+
+func paint_ended(c: &mut canvas.Canvas, g: &Game) {
+    wide = 30;
+    column = (c.w - wide) / 2;
+    row = c.rows() / 2 - 7;
+    c.panel(column - 4, row, wide + 8, 14, draw.INK, min(0.88, g.since * 3.0));
+    if g.since < 0.25 {
+        return;
+    }
+    title = if g.new_best { "Your best dive yet" } else { "Out of breath" };
+    c.text((c.w - len(title)) / 2, row + 1, title, if g.new_best { draw.GOLD } else { draw.SNOW });
+    paint_line(c, column, row + 3, wide, "Points", draw.number(g.sea.score), draw.SNOW);
+    paint_line(c, column, row + 4, wide, "Best", draw.number(g.best), draw.SNOW);
+    paint_line(c, column, row + 5, wide, "Fish", draw.number(g.sea.fish_total), draw.SNOW);
+    paint_line(c, column, row + 6, wide, "Deepest", f"{int(g.sea.deepest / 2.0)} m", draw.SNOW);
+    if g.sea.haul > 0 {
+        paint_line(c, column, row + 7, wide, "Lost on the way up", draw.number(g.sea.haul), draw.SALMON);
+    }
+    names = ["Enter", "u", "q"];
+    mut what = ["dive again", "take it back", "quit"];
+    if g.rewinds == 0 {
+        what[1] = "no rewinds left";
+    }
+    paint_keys(c, column - 3, row + 9, names[0..3], what[0..3]);
+}
+
+func paint(c: &mut canvas.Canvas, g: &Game) {
+    if c.w < SMALL_W || c.rows() < SMALL_H {
+        c.clear_text();
+        for i in 0..len(c.px) {
+            c.px[i] = draw.INK;
+        }
+        c.text_center(c.rows() / 2 - 1, "The sea needs more room", draw.SNOW);
+        c.text_center(c.rows() / 2, f"{c.w} by {c.rows()}, at least {SMALL_W} by {SMALL_H}", draw.ICE);
+        return;
+    }
+    draw.scene(c, &g.sea, g.view);
+    if g.screen == Screen.Title {
+        c.clear_text();
+    }
+    match g.screen {
+        Screen.Title => { paint_title(c, g); }
+        Screen.Playing => { paint_hud(c, g); }
+        Screen.Paused => {
+            paint_hud(c, g);
+            paint_paused(c);
+        }
+        Screen.Rewinding => {
+            draw.rewound(c, g.sea.time);
+            paint_hud(c, g);
+            c.text_center(c.rows() / 2 - 6, "Rewinding", draw.SNOW);
+        }
+        Screen.Ended => { paint_ended(c, g); }
+    }
+    if g.open < 1.0 {
+        if g.open < 0.6 {
+            c.clear_text();
+        }
+        // it opens slowly at first, so the seal is seen before the sea is
+        draw.iris(c, g.sea.x - g.view.x, g.sea.y - g.view.y, g.open * g.open);
+    }
+}
+
+// asks for the size and waits a moment for the answer
+func first_size(rest: &mut Vec[u8]) -> canvas.Canvas {
+    truecolor = term.has_truecolor();
+    for i in 0..100 {
+        for k in term.keys(rest, &term.read_bytes()) {
+            if let term.Key.Size(w, h) = k {
+                return canvas.new(w, h, truecolor);
+            }
+        }
+        term.sleep_ms(5);
+    }
+    return canvas.new(80, 24, truecolor);
+}
+
+func play() {
+    if !term.send(&String.from(f"{term.OPEN}{term.ASK_SIZE}")) {
+        return;
+    }
+    mut rest: Vec[u8] = Vec.new();
+    mut c = first_size(&mut rest);
+    mut g = new_game(load_best());
+    mut last = os.now_ms();
+    mut asked = last;
+    mut behind = 0.0;
+    while !g.done {
+        now = os.now_ms();
+        // after a stop of the whole program the game goes on where it was
+        behind = min(behind + float(max(0, now - last)) / 1000.0, 0.1);
+        last = now;
+        for k in term.keys(&mut rest, &term.read_bytes()) {
+            if let term.Key.Size(w, h) = k {
+                if w != c.columns() || h != c.rows() {
+                    c = canvas.new(w, h, c.truecolor);
+                    g.view = draw.follow(g.view, &g.sea, c.w, c.h, g.place(), true);
+                    if !term.send(&String.from("\x1b[0m\x1b[2J")) {
+                        return;
+                    }
+                }
+            } else {
+                g.press(&k);
+            }
+        }
+        while behind >= world.STEP {
+            behind -= world.STEP;
+            g.tick();
+            // a new game starts far from the old view, so the view jumps there
+            jump = abs(g.view.x - g.sea.x) > 500.0;
+            // time runs back three times as fast, so the view has to hurry
+            for i in 0..if g.screen == Screen.Rewinding { 14 } else { 1 } {
+                g.view = draw.follow(g.view, &g.sea, c.w, c.h, g.place(), jump);
+            }
+        }
+        paint(&mut c, &g);
+        mut frame = c.flush();
+        // there is no event for a new size without signals, so it is asked for twice a second
+        if now - asked > 500 {
+            asked = now;
+            frame.push(term.ASK_SIZE);
+        }
+        if !term.send(&frame) {
+            return;
+        }
+        term.sleep_ms(16 - (os.now_ms() - now));
+    }
+}
+
+func quoted(text: str) -> String {
+    mut out = String.from("'");
+    for ch in text.chars() {
+        if ch == '\'' {
+            out.push("'\\''");
+        } else {
+            out.push_char(ch);
+        }
+    }
+    out.push("'");
+    return out;
+}
+
+func main() -> int {
+    if os.env("NILI_DIVE_INSIDE").is_some() {
+        play();
+        return 0;
+    }
+    if os.is_windows() {
+        os.eprint("nili dive needs a unix terminal, on windows it runs in wsl");
+        return 1;
+    }
+    // the game runs inside a shell that puts the terminal back whatever happens to the game
+    mut script = String.from("if ! test -t 0 || ! test -t 1; then echo 'nili dive needs a terminal' >&2; exit 1; fi\n");
+    script.push("old=$(stty -g) || exit 1\n");
+    script.push("trap : HUP INT TERM\n");
+    script.push("stty -icanon -echo -isig -ixon min 0 time 0\n");
+    script.push(f"NILI_DIVE_INSIDE=1 {quoted(arg(0))}\n");
+    script.push("code=$?\n");
+    script.push("stty \"$old\"\n");
+    script.push("printf '\\033[?2026l\\033[?1004l\\033[?7h\\033[?25h\\033[0m\\033[?1049l'\n");
+    script.push("exit $code\n");
+    return os.shell(script);
+}
